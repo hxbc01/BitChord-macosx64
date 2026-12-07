@@ -5,7 +5,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -19,6 +18,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalWindowInfo
 import coil3.compose.LocalPlatformContext
 import com.music.bitchord.ui.graphics.forPixelAccess
 import com.music.bitchord.ui.graphics.paletteSwatches
@@ -82,11 +83,13 @@ fun MeshGradientBackground(
      *
      * Off everywhere the mesh fills a screen, for the reason in the class note:
      * a full-screen blur re-drawn at refresh rate is the most expensive thing
-     * this app does, and nobody is looking at it. On the Replay's cards it is
-     * the opposite trade — the surface is a few hundred dp of a card the user
-     * has deliberately opened and is looking straight at, the motion is what
-     * makes the card feel like an object rather than a picture of one, and
-     * "reduce animation" still stops it dead.
+     * this app does, and nobody is looking at it. On a card it can be the
+     * opposite trade, but only where the motion is the point — a Home-page
+     * card that idles on screen all day is not.
+     *
+     * Even when this is on, the phase is advanced at [CONTINUOUS_FPS] rather
+     * than once per display frame: the drift is slow enough that the eye cannot
+     * tell, and every step costs a redraw of the mesh behind it.
      */
     continuous: Boolean = false,
     /**
@@ -113,6 +116,10 @@ fun MeshGradientBackground(
     colorFadeMillis: Int = 1400,
 ) {
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val reduceDynamicBlur by PlayerSettings.reduceDynamicBlur.collectAsStateWithLifecycle()
+    // A window the listener has moved away from has no business animating; the
+    // mesh freezes where it is and picks up again on the next focus.
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
 
     val tuned = (palette.colors.ifEmpty { FallbackColors } + FallbackColors)
         .take(4)
@@ -129,18 +136,38 @@ fun MeshGradientBackground(
     // Read in the draw lambda, not here: an Animatable read during draw
     // invalidates only the drawing, leaving composition out of the loop.
     val phase = remember { Animatable(0f) }
-    LaunchedEffect(trackKey, reduceAnimation, continuous, animated) {
+    LaunchedEffect(trackKey, reduceAnimation, continuous, animated, windowFocused) {
         when {
             !animated || reduceAnimation -> phase.snapTo(0f)
+            // Nothing is animating in a window the listener is not looking at.
+            // The phase is left where it was, so focus restores the picture
+            // rather than restarting the drift.
+            !windowFocused -> Unit
             // A full turn at a time, restarted rather than looped with an
             // infinite spec: the blobs' speeds are irrational multiples of each
             // other, so the pattern never repeats, and a linear phase keeps the
             // orbit even instead of easing to a halt each lap.
-            continuous -> while (isActive) {
-                phase.animateTo(
-                    targetValue = phase.value + (2 * PI).toFloat(),
-                    animationSpec = tween(driftMillis * 4, easing = LinearEasing),
-                )
+            continuous -> {
+                val fullTurn = (2 * PI).toFloat()
+                // Radians per second, so each 30 Hz step moves by real time
+                // rather than by a fixed guess at the frame interval.
+                val radiansPerSecond = fullTurn / (driftMillis * 4f / 1_000f)
+                var last = 0L
+                while (isActive) {
+                    var next: Float? = null
+                    withFrameNanos { now ->
+                        if (last == 0L) {
+                            last = now
+                        } else {
+                            val seconds = (now - last) / 1_000_000_000f
+                            if (seconds >= 1f / CONTINUOUS_FPS) {
+                                last = now
+                                next = (phase.value + radiansPerSecond * seconds) % fullTurn
+                            }
+                        }
+                    }
+                    next?.let { phase.snapTo(it) }
+                }
             }
             else -> phase.animateTo(
                 targetValue = phase.value + DRIFT_RADIANS,
@@ -152,6 +179,11 @@ fun MeshGradientBackground(
     // Scale up slightly so the blur's clamped edges never show, then blur the
     // whole layer (RenderEffect, API 31+; a no-op below — the radial falloff
     // already reads soft there).
+    //
+    // A mesh that keeps moving skips the blur: the radial falloff is already
+    // soft, and re-blurring the layer at every step is exactly the cost this
+    // composable's class note warns about. A settled one keeps it, where it is
+    // paid once rather than once per frame.
     //
     // Clipped on the way out, and from a layer of its own rather than by setting
     // `clip` on the one below: that one clips what is drawn *into* it, in its own
@@ -172,7 +204,13 @@ fun MeshGradientBackground(
                 scaleY = 1.3f
             }
             .background(baseColor)
-            .blur(blurRadius),
+            .then(
+                if (continuous || reduceDynamicBlur) {
+                    Modifier
+                } else {
+                    Modifier.blur(blurRadius)
+                },
+            ),
     ) {
         val anchors = listOf(
             Offset(0.20f, 0.25f),
@@ -248,9 +286,10 @@ val WelcomeMeshPalettes: List<MeshPalette> = listOf(
 @Composable
 fun cyclingMeshPalette(palettes: List<MeshPalette>, stepMillis: Int = MESH_CYCLE_MILLIS): MeshPalette {
     val reduceAnimation by PlayerSettings.reduceAnimation.collectAsStateWithLifecycle()
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
     var step by remember { mutableIntStateOf(0) }
-    LaunchedEffect(reduceAnimation, stepMillis) {
-        if (reduceAnimation) return@LaunchedEffect
+    LaunchedEffect(reduceAnimation, stepMillis, windowFocused) {
+        if (reduceAnimation || !windowFocused) return@LaunchedEffect
         while (isActive) {
             delay(stepMillis.toLong())
             step++
@@ -303,6 +342,15 @@ fun rememberArtworkColors(imageUrl: String?, canvasFrame: ImageBitmap? = null): 
  * that would land the blobs back where they started.
  */
 private const val DRIFT_RADIANS = (PI * 0.45f).toFloat()
+
+/**
+ * Steps per second for a [MeshGradientBackground] that keeps drifting.
+ *
+ * The blobs cross the card slowly enough that half the display's rate is
+ * indistinguishable, and it halves the redraws the mesh (and the blur under
+ * it) would otherwise cost.
+ */
+private const val CONTINUOUS_FPS = 30f
 
 /**
  * The player's four mesh colours for [bitmap], for surfaces that draw the mesh

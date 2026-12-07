@@ -6305,6 +6305,16 @@ private fun DesktopSettingsScreen(
             }
             if (section == DesktopSettingsSection.APPEARANCE) item {
                 SettingsGroup(DesktopStrings["appearance", "Appearance"]) {
+                    val reduceAnimation by DesktopAppearanceSettings.reduceAnimation.collectAsState()
+                    SettingsToggle(
+                        DesktopStrings["reduce_animation", "Reduce animation"],
+                        DesktopStrings[
+                            "reduce_animation_subtitle",
+                            "Freezes the drifting gradients and other ambient motion",
+                        ],
+                        reduceAnimation,
+                        DesktopAppearanceSettings::setReduceAnimation,
+                    )
                     val reduceDynamicBlur by DesktopAppearanceSettings.reduceDynamicBlur.collectAsState()
                     SettingsToggle(
                         DesktopStrings["reduce_dynamic_blur", "Reduce dynamic blur"],

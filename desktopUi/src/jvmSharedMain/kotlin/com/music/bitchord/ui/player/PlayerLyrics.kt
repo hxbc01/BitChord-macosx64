@@ -626,7 +626,10 @@ internal fun CurrentLyricStrip(
     var stripRtl by remember { mutableStateOf(false) }
     var activeText by remember { mutableStateOf("") }
     if (isSynced) {
-        val clock = rememberLyricClock(trackKey, playhead, isPlaying)
+        // Only the line switch reads this clock — the sweep has one of its own
+        // below — so a few ticks a second is all it needs, and the whole strip
+        // is spared sixty recompositions a second to learn the same line.
+        val clock = rememberLyricClock(trackKey, playhead, isPlaying, fps = 4)
         val index by remember(lines) {
             derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue } }
         }
@@ -740,6 +743,13 @@ private fun rememberLyricClock(
     trackKey: Any,
     playhead: LyricPlayhead,
     isPlaying: Boolean,
+    /**
+     * How often the clock is allowed to ask for a frame. A full vsync is only
+     * worth paying for where words are being swept; a strip that just changes
+     * lines a few times a minute reads the same at a fraction of the rate, and
+     * every tick no longer drags a whole window redraw behind it.
+     */
+    fps: Int = 60,
 ): MutableLongState {
     val clock = remember(trackKey) {
         mutableLongStateOf(Snapshot.withoutReadObservation { playhead.positionMs })
@@ -771,17 +781,35 @@ private fun rememberLyricClock(
     // reading instead, every reading restarted it, and each restart spent a
     // frame waiting for its first frame time — a hitch twice a second.
     val foreground = rememberIsForeground()
-    LaunchedEffect(engine, playhead, isPlaying, foreground) {
+    LaunchedEffect(engine, playhead, isPlaying, foreground, fps) {
         if (!isPlaying || !foreground) return@LaunchedEffect
         engine.restart()
-        while (true) {
-            withFrameNanos { frameNanos ->
-                // Readings are stamped on the System.nanoTime clock. The frame
-                // time is that clock too wherever it is a vsync stamp, and is
-                // preferred for being evenly spaced; anywhere it is not, the
-                // two are seconds apart and the real clock is used instead.
-                val system = System.nanoTime()
-                val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
+        if (fps >= 60) {
+            while (true) {
+                withFrameNanos { frameNanos ->
+                    // Readings are stamped on the System.nanoTime clock. The frame
+                    // time is that clock too wherever it is a vsync stamp, and is
+                    // preferred for being evenly spaced; anywhere it is not, the
+                    // two are seconds apart and the real clock is used instead.
+                    val system = System.nanoTime()
+                    val now = if (abs(system - frameNanos) < SAME_CLOCK_NANOS) frameNanos else system
+                    val sampledAt = playhead.sampledAtNanos
+                    clock.longValue = engine.frame(
+                        nowMs = nanosToMs(now),
+                        reportedMs = playhead.positionMs,
+                        sampledAtMs = if (sampledAt > 0L) nanosToMs(sampledAt) else Double.NaN,
+                        discontinuity = playhead.discontinuity,
+                    )
+                }
+            }
+        } else {
+            // Waiting on a delay rather than on the next vsync: a frame request
+            // is what asks Compose to render, so at a lower rate the window is
+            // only redrawn when the clock actually moves.
+            val stepMs = (1_000L / fps.coerceAtLeast(1)).coerceAtLeast(16L)
+            while (true) {
+                delay(stepMs)
+                val now = System.nanoTime()
                 val sampledAt = playhead.sampledAtNanos
                 clock.longValue = engine.frame(
                     nowMs = nanosToMs(now),
@@ -2840,7 +2868,12 @@ private fun CurrentLyricLine(
         return
     }
 
-    val clock = rememberLyricClock(trackKey, playhead, isPlaying)
+    val clock = rememberLyricClock(
+        trackKey,
+        playhead,
+        isPlaying,
+        fps = remember(lines) { if (lines.any { it.isWordSynced }) 20 else 8 },
+    )
 
     val index by remember(lines) {
         derivedStateOf { lines.indexOfLast { it.timeMs <= clock.longValue } }

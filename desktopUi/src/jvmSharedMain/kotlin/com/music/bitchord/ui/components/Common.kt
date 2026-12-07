@@ -810,12 +810,14 @@ fun SignInBanner(onSignIn: () -> Unit, modifier: Modifier = Modifier) {
             .clip(RoundedCornerShape(22.dp))
             .clickable(interactionSource = interaction, indication = null, onClick = onSignIn),
     ) {
-        // A card is a few hundred dp the reader is looking straight at, which
-        // is the case the mesh lets keep moving — see its `continuous` note.
+        // The banner sits on Home all day, so it settles rather than drifting:
+        // an orbit here was a permanent redraw of a blurred card behind every
+        // page. The palette still wanders, just slowly enough to leave the
+        // surface at rest between fades — see the mesh's `continuous` note.
         MeshGradientBackground(
-            palette = cyclingMeshPalette(WelcomeMeshPalettes),
+            palette = cyclingMeshPalette(WelcomeMeshPalettes, stepMillis = 20_000),
             modifier = Modifier.matchParentSize(),
-            continuous = true,
+            continuous = false,
             driftMillis = 6_000,
             blurRadius = 36.dp,
             colorFadeMillis = MESH_CYCLE_MILLIS,

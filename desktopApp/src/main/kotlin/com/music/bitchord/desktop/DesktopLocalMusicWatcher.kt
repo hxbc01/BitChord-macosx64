@@ -67,7 +67,7 @@ internal object DesktopLocalMusicWatcher {
         try {
             val registered = DesktopLocalMusic.roots()
                 .filter(Files::isDirectory)
-                .sumOf { register(it, service) }
+                .sumOf { register(it, service, watchDepth(it)) }
             if (registered == 0) return
 
             var pendingSince = 0L
@@ -99,14 +99,24 @@ internal object DesktopLocalMusicWatcher {
         return kotlin.coroutines.coroutineContext[Job]?.isActive != false
     }
 
-    /** Registers [root] and everything under it, returning how many directories were taken. */
-    private fun register(root: Path, service: WatchService): Int {
+    /**
+     * How deep a root is watched. Downloads is a transit folder — browsers and
+     * unpackers churn through it constantly, and an FSEvents watch over its
+     * whole tree never sleeps. Files dropped straight into it are still seen;
+     * the albums people keep live under Music, which is watched all the way
+     * down.
+     */
+    private fun watchDepth(root: Path): Int =
+        if (root.fileName?.toString()?.lowercase() == "downloads") 1 else WATCH_DEPTH
+
+    /** Registers [root] and everything under it to [depth], returning how many directories were taken. */
+    private fun register(root: Path, service: WatchService, depth: Int): Int {
         var count = 0
         runCatching {
             Files.walkFileTree(
                 root,
                 emptySet(),
-                WATCH_DEPTH,
+                depth,
                 object : SimpleFileVisitor<Path>() {
                     override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                         runCatching {
